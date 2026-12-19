@@ -1,0 +1,8 @@
+logs/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+Thumbs.db
+profile_roundtrip.bin
+profile_226.bin

@@ -1,0 +1,77 @@
+#!/system/bin/sh
+# TEMPROOT_PAYLOAD_V5F: fast handoff (rootd4 + suinject + watchdog + modules)
+# Must finish quickly: the LSPrivilege root-shell worker has a short lifetime.
+D=/data/local/tmp
+BIN=/system/bin
+LOG=$D/root_evidence.txt
+export PATH=$BIN:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin
+: > "$LOG" 2>/dev/null
+exec >>"$LOG" 2>&1
+
+echo "== payload v5f $(date) =="
+echo "uid=$(id -u) name=$(id -un 2>/dev/null) enforce=$(getenforce)"
+grep -E 'Uid|Gid|CapEff' /proc/self/status 2>/dev/null
+
+$BIN/chmod 755 $D/rootd4 $D/su2 $D/suinject.sh $D/watchdog.sh $D/restart_rootd.sh $D/modules.sh 2>/dev/null
+$BIN/chmod 777 $D/.lsprivilege_root.sh 2>/dev/null
+
+# Stop old watchdog first (this script's cmdline does not contain the pattern).
+$BIN/pkill -9 -f '/data/local/tmp/watchdog.sh' 2>/dev/null
+# Stop rootd/rootd4 daemons by exact comm (handlers rootd4-h drain and exit on their own).
+$BIN/pkill -9 -x rootd 2>/dev/null
+$BIN/pkill -9 -x rootd4 2>/dev/null
+$BIN/sleep 0.25
+rm -f $D/rootd.sock $D/rootd.pid
+
+# Start rootd4 and wait briefly for pidfile + comm + socket.
+setsid $D/rootd4 </dev/null >/dev/null 2>&1 &
+i=0
+rp=""
+while [ $i -lt 50 ]; do
+  rp=$(cat $D/rootd.pid 2>/dev/null)
+  if [ -n "$rp" ] && [ -S "$D/rootd.sock" ] && [ "$(cat /proc/$rp/comm 2>/dev/null)" = "rootd4" ]; then
+    break
+  fi
+  i=$((i+1))
+  $BIN/sleep 0.05
+done
+rp=$(cat $D/rootd.pid 2>/dev/null)
+if [ -z "$rp" ] || [ ! -S "$D/rootd.sock" ] || [ "$(cat /proc/$rp/comm 2>/dev/null)" != "rootd4" ]; then
+  echo "rootd_start=FAIL pid=$rp sock=$([ -S $D/rootd.sock ] && echo ok || echo missing)"
+  exit 1
+fi
+$BIN/chmod 666 $D/rootd.sock 2>/dev/null
+echo "rootd_start=OK pid=$rp"
+
+setsid $BIN/sh $D/watchdog.sh </dev/null >/dev/null 2>&1 &
+echo "watchdog_pid=$(pgrep -f '^/system/bin/sh /data/local/tmp/watchdog.sh$' 2>/dev/null | $BIN/head -1)"
+
+# suinject is idempotent and self-repairing; run once (retry once on failure)
+$BIN/sh $D/suinject.sh
+SRC=$?
+if [ $SRC -ne 0 ]; then
+  $BIN/sleep 0.3
+  $BIN/sh $D/suinject.sh
+  SRC=$?
+fi
+echo "suinject_rc=$SRC"
+A=$($BIN/md5sum $BIN/su 2>/dev/null | $BIN/cut -d' ' -f1)
+W=$($BIN/md5sum $D/su2 2>/dev/null | $BIN/cut -d' ' -f1)
+echo "su_sys=$A want=$W"
+
+$BIN/sh $D/modules.sh
+echo "modules_rc=$?"
+
+SUOUT=$($BIN/su -c 'id -u' 2>&1 | $BIN/head -1)
+echo "su_test=$SUOUT"
+$BIN/chmod 644 $D/root_evidence.txt $D/suinject.log $D/watchdog.log $D/modules.log 2>/dev/null
+if [ "$A" != "$W" ]; then
+  echo "RESULT=FAIL su_mismatch"
+  exit 1
+fi
+if [ "$SUOUT" != "0" ]; then
+  echo "RESULT=FAIL su_test=$SUOUT"
+  exit 1
+fi
+echo "RESULT=OK"
+exit 0
